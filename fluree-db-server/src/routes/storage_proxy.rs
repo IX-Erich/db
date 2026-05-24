@@ -27,7 +27,7 @@ use axum::{
     Json,
 };
 use fluree_db_api::block_fetch::{self, BlockContent, EnforcementMode, LedgerBlockContext};
-use fluree_db_api::{verify_commit_blob, StorageMethod, StorageRead};
+use fluree_db_api::{verify_commit_blob, RefreshOpts, StorageMethod, StorageRead};
 use fluree_db_core::flake::Flake;
 use fluree_db_core::ContentKind;
 use fluree_db_core::{ContentId, CODEC_FLUREE_COMMIT};
@@ -318,7 +318,7 @@ pub async fn get_block(
 
     // 3. Namespace guard: ensure `body.ledger` is a real ledger (not a graph source alias)
     let fluree = &state.fluree;
-    fluree
+    let ns_record = fluree
         .nameservice()
         .lookup(&body.ledger)
         .await
@@ -347,11 +347,24 @@ pub async fn get_block(
         policy_class: effective_policy_class,
     };
 
-    // Load ledger context for leaf decoding + policy filtering
-    // Force a fresh load so policy evaluation sees current data.
-    // This avoids stale-cache issues after reindex updates.
-    fluree.disconnect_ledger(&body.ledger).await;
-
+    // Load ledger context for leaf decoding + policy filtering. Use the
+    // cached handle, then refresh it to at least the namespace commit
+    // watermark. This keeps policy evaluation current without evicting and
+    // fully reloading the ledger on every block fetch.
+    fluree
+        .ledger_cached(&body.ledger)
+        .await
+        .map_err(|e| ServerError::internal(format!("Ledger load failed: {e}")))?;
+    fluree
+        .refresh(
+            &body.ledger,
+            RefreshOpts {
+                min_t: Some(ns_record.commit_t),
+            },
+        )
+        .await
+        .map_err(|e| ServerError::internal(format!("Ledger refresh failed: {e}")))?
+        .ok_or_else(|| ServerError::not_found("Block not found"))?;
     let handle = fluree
         .ledger_cached(&body.ledger)
         .await
