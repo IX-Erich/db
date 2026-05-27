@@ -16,10 +16,11 @@
 use super::{parse_garbage_record, CleanGarbageConfig, CleanGarbageResult};
 use super::{DEFAULT_MAX_OLD_INDEXES, DEFAULT_MIN_TIME_GARBAGE_MINS};
 use crate::error::Result;
+use fluree_db_binary_index::format::branch::read_branch_from_bytes;
 use fluree_db_binary_index::IndexRoot;
 use fluree_db_core::storage::ContentStore;
 use fluree_db_core::ContentId;
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 
 /// Entry in the prev-index chain.
 pub(crate) struct IndexChainEntry {
@@ -194,16 +195,35 @@ pub async fn clean_garbage(
         }
 
         // Release the garbage nodes (CID strings parsed back to ContentId).
+        // Protect every artifact still reachable from roots newer than
+        // entry_to_delete. This makes GC safe even if a garbage manifest is
+        // incomplete or over-eager, and preserves crash safety while processing
+        // old indexes one at a time.
+        let protected_artifact_ids = collect_live_artifact_ids(
+            store,
+            &index_chain[..i],
+            config.artifact_cache_dir.as_deref(),
+        )
+        .await;
         let release_started = std::time::Instant::now();
         tracing::debug!(
             t = manifest_entry.t,
             garbage_id = %garbage_id,
             items = record.garbage.len(),
+            protected_items = protected_artifact_ids.len(),
             "GC releasing garbage record items"
         );
         for item in &record.garbage {
             match item.parse::<ContentId>() {
                 Ok(cid) => {
+                    if protected_artifact_ids.contains(&cid) {
+                        tracing::warn!(
+                            cid = %cid,
+                            t = manifest_entry.t,
+                            "Skipping GC release of CID still referenced by a newer index root"
+                        );
+                        continue;
+                    }
                     if let Err(e) = store.release(&cid).await {
                         tracing::debug!(
                             cid = %cid,
@@ -283,6 +303,53 @@ pub(crate) async fn walk_prev_index_chain_cs(
     walk_prev_index_chain_cs_cached(store, current_root_id, None).await
 }
 
+async fn collect_live_artifact_ids(
+    store: &dyn ContentStore,
+    entries: &[IndexChainEntry],
+    artifact_cache_dir: Option<&Path>,
+) -> HashSet<ContentId> {
+    let mut ids = HashSet::new();
+
+    for entry in entries {
+        for id in entry.root.all_cas_ids() {
+            ids.insert(id);
+        }
+
+        for ng in &entry.root.named_graphs {
+            for (_, branch_cid) in &ng.orders {
+                let Ok(branch_bytes) =
+                    get_cached_or_remote(store, branch_cid, artifact_cache_dir).await
+                else {
+                    tracing::debug!(
+                        branch_cid = %branch_cid,
+                        t = entry.t,
+                        "Could not load named graph branch while building GC live set"
+                    );
+                    continue;
+                };
+
+                let Ok(branch) = read_branch_from_bytes(&branch_bytes) else {
+                    tracing::debug!(
+                        branch_cid = %branch_cid,
+                        t = entry.t,
+                        "Could not decode named graph branch while building GC live set"
+                    );
+                    continue;
+                };
+
+                for leaf in branch.leaves {
+                    ids.insert(leaf.leaf_cid);
+                    if let Some(sidecar_cid) = leaf.sidecar_cid {
+                        ids.insert(sidecar_cid);
+                    }
+                }
+            }
+        }
+    }
+
+    ids
+}
+
 async fn get_cached_or_remote(
     store: &dyn ContentStore,
     id: &ContentId,
@@ -354,10 +421,17 @@ pub(crate) async fn walk_prev_index_chain_cs_cached(
 mod tests {
     use super::*;
     use fluree_db_binary_index::{
+        format::{
+            branch::{build_branch_bytes, LeafEntry},
+            index_root::NamedGraphRouting,
+            run_record::RunSortOrder,
+            run_record_v2::RunRecordV2,
+        },
         BinaryGarbageRef, BinaryPrevIndexRef, DictPackRefs, DictRefs, DictTreeRefs, IndexRoot,
     };
     use fluree_db_core::prelude::*;
     use fluree_db_core::storage::content_store_for;
+    use fluree_db_core::SubjectId;
     use std::collections::BTreeMap;
 
     const LEDGER: &str = "test:main";
@@ -892,6 +966,138 @@ mod tests {
         assert!(store.has(&cid4).await.unwrap());
         assert!(store.has(&cid5).await.unwrap());
         assert!(store.has(&garb_cid4).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_gc_skips_artifacts_referenced_by_newer_named_graph_branch() {
+        let storage = MemoryStorage::new();
+        let store = test_store(&storage);
+
+        let old_ts = current_timestamp_ms() - (60 * 60 * 1000);
+        let zero_key = RunRecordV2 {
+            s_id: SubjectId::from(0u64),
+            o_key: 0,
+            p_id: 0,
+            t: 0,
+            o_i: 0,
+            o_type: 0,
+            g_id: 1,
+        };
+
+        let protected_leaf_bytes = b"protected named graph leaf";
+        let protected_leaf_cid = ContentId::new(ContentKind::IndexLeaf, protected_leaf_bytes);
+        let protected_leaf_addr = fluree_db_core::content_address(
+            "memory",
+            ContentKind::IndexLeaf,
+            LEDGER,
+            &protected_leaf_cid.digest_hex(),
+        );
+        storage
+            .write_bytes(&protected_leaf_addr, protected_leaf_bytes)
+            .await
+            .unwrap();
+
+        let protected_sidecar_bytes = b"protected sidecar";
+        let protected_sidecar_cid =
+            ContentId::new(ContentKind::HistorySidecar, protected_sidecar_bytes);
+        let protected_sidecar_addr = fluree_db_core::content_address(
+            "memory",
+            ContentKind::HistorySidecar,
+            LEDGER,
+            &protected_sidecar_cid.digest_hex(),
+        );
+        storage
+            .write_bytes(&protected_sidecar_addr, protected_sidecar_bytes)
+            .await
+            .unwrap();
+
+        let branch_bytes = build_branch_bytes(
+            RunSortOrder::Spot,
+            1,
+            &[LeafEntry {
+                first_key: zero_key,
+                last_key: zero_key,
+                row_count: 1,
+                leaf_cid: protected_leaf_cid.clone(),
+                sidecar_cid: Some(protected_sidecar_cid.clone()),
+            }],
+        );
+        let protected_branch_cid = ContentId::new(ContentKind::IndexBranch, &branch_bytes);
+        let protected_branch_addr = fluree_db_core::content_address(
+            "memory",
+            ContentKind::IndexBranch,
+            LEDGER,
+            &protected_branch_cid.digest_hex(),
+        );
+        storage
+            .write_bytes(&protected_branch_addr, &branch_bytes)
+            .await
+            .unwrap();
+
+        let (base_root_cid, base_root_addr) =
+            cid_and_addr(ContentKind::IndexRoot, b"root-live-set-base");
+        let base_root_bytes = minimal_fir6(1, None, None);
+        storage
+            .write_bytes(&base_root_addr, &base_root_bytes)
+            .await
+            .unwrap();
+
+        let garbage_json = format!(
+            r#"{{"ledger_id": "{LEDGER}", "t": 2, "garbage": ["{protected_branch_cid}", "{protected_leaf_cid}", "{protected_sidecar_cid}"], "created_at_ms": {old_ts}}}"#
+        );
+        let garbage_cid = ContentId::new(ContentKind::GarbageRecord, garbage_json.as_bytes());
+        let garbage_addr = fluree_db_core::content_address(
+            "memory",
+            ContentKind::GarbageRecord,
+            LEDGER,
+            &garbage_cid.digest_hex(),
+        );
+        storage
+            .write_bytes(&garbage_addr, garbage_json.as_bytes())
+            .await
+            .unwrap();
+
+        let (current_root_cid, current_root_addr) =
+            cid_and_addr(ContentKind::IndexRoot, b"root-live-set-current");
+        let mut current_root = IndexRoot::decode(&minimal_fir6(
+            2,
+            Some(BinaryPrevIndexRef {
+                t: 1,
+                id: base_root_cid.clone(),
+            }),
+            Some(BinaryGarbageRef {
+                id: garbage_cid.clone(),
+            }),
+        ))
+        .unwrap();
+        current_root.named_graphs = vec![NamedGraphRouting {
+            g_id: 1,
+            orders: vec![(RunSortOrder::Spot, protected_branch_cid.clone())],
+        }];
+        storage
+            .write_bytes(&current_root_addr, &current_root.encode())
+            .await
+            .unwrap();
+
+        let result = clean_garbage(
+            &store,
+            &current_root_cid,
+            CleanGarbageConfig {
+                max_old_indexes: Some(0),
+                min_time_garbage_mins: Some(30),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.indexes_cleaned, 1);
+        assert_eq!(result.nodes_deleted, 0);
+        assert!(!store.has(&base_root_cid).await.unwrap());
+        assert!(store.has(&current_root_cid).await.unwrap());
+        assert!(store.has(&protected_branch_cid).await.unwrap());
+        assert!(store.has(&protected_leaf_cid).await.unwrap());
+        assert!(store.has(&protected_sidecar_cid).await.unwrap());
     }
 
     /// End-to-end: simulates an incremental index update that replaces leaf,

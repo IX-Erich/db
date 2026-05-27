@@ -1020,7 +1020,8 @@ impl BackgroundIndexerWorker {
             }
         };
         let result =
-            crate::build_index_for_record(content_store, &record, self.config.clone()).await;
+            crate::build_index_for_record(content_store.clone(), &record, self.config.clone())
+                .await;
 
         match result {
             Ok(index_result) => {
@@ -1053,7 +1054,7 @@ impl BackgroundIndexerWorker {
                             "Skipping background GC; index chain cannot exceed retention yet"
                         );
                     } else {
-                        let gc_store = self.backend.content_store(&index_result.ledger_id);
+                        let gc_store = content_store.clone();
                         let gc_root_id = index_result.root_id.clone();
                         let gc_config = crate::gc::CleanGarbageConfig {
                             max_old_indexes: Some(self.config.gc_max_old_indexes),
