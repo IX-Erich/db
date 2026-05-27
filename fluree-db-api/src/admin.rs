@@ -15,7 +15,7 @@ use fluree_db_core::{
     format_ledger_id, DEFAULT_BRANCH,
 };
 use fluree_db_indexer::{clean_garbage, rebuild_index_from_commits, CleanGarbageConfig};
-use fluree_db_nameservice::NsRecord;
+use fluree_db_nameservice::{branched_content_store_for_record, NsRecord};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
@@ -1670,13 +1670,12 @@ impl crate::Fluree {
             }
         }
 
-        let index_result = rebuild_index_from_commits(
-            self.content_store(&ledger_id),
-            &ledger_id,
-            &record,
-            indexer_config,
-        )
-        .await?;
+        let content_store =
+            branched_content_store_for_record(self.backend(), self.nameservice(), &record).await?;
+
+        let index_result =
+            rebuild_index_from_commits(content_store.clone(), &ledger_id, &record, indexer_config)
+                .await?;
 
         info!(
             ledger_id = %ledger_id,
@@ -1723,7 +1722,7 @@ impl crate::Fluree {
                 "Skipping background garbage collection; index chain cannot exceed retention yet"
             );
         } else {
-            let gc_store = self.content_store(&ledger_id);
+            let gc_store = content_store.clone();
             let gc_root_id = index_result.root_id.clone();
             let gc_config = CleanGarbageConfig {
                 max_old_indexes: Some(gc_max_old_indexes),
